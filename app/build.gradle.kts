@@ -7,13 +7,29 @@ plugins {
 android {
     namespace = "com.example.outline"
     compileSdk = 35
+
     defaultConfig {
         applicationId = "com.example.outline"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = (System.getenv("BITRISE_BUILD_NUMBER") ?: "1").toInt()
         versionName = "1.0"
     }
+
+    // A fixed signing key so new builds can update the installed app
+    signingConfigs {
+        create("outline") {
+            storeFile = file("outline.keystore")
+            storePassword = "outline123"
+            keyAlias = "outline"
+            keyPassword = "outline123"
+            storeType = "pkcs12"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("outline") }
+    }
+
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
