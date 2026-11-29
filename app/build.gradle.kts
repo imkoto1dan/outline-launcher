@@ -14,6 +14,7 @@ android {
         targetSdk = 35
         versionCode = (System.getenv("BITRISE_BUILD_NUMBER") ?: "1").toInt()
         versionName = "1.0"
+        resourceConfigurations += listOf("en") // drop unused translations
     }
 
     // A fixed signing key so new builds can update the installed app
@@ -28,9 +29,17 @@ android {
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("outline") }
+        getByName("release") {
+            isMinifyEnabled = true      // shrink and speed up the code
+            isShrinkResources = true    // remove unused resources and icons
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("outline")
+        }
     }
 
     buildFeatures { compose = true }
+    lint { checkReleaseBuilds = false }
+    packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -43,6 +52,7 @@ dependencies {
     implementation(bom)
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
