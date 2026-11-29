@@ -1,17 +1,24 @@
 package com.example.outline
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -24,21 +31,33 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 private val Black = Color(0xFF0B0B0C)
 private val Paper = Color(0xFFF5F5F2)
@@ -72,13 +91,37 @@ class MainActivity : ComponentActivity() {
         if (Settings.canDrawOverlays(this)) {
             ContextCompat.startForegroundService(this, Intent(this, LockService::class.java))
         }
+        // After an update the system sometimes forgets to reconnect the listener
+        if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
+            try {
+                NotificationListenerService.requestRebind(ComponentName(this, MediaListener::class.java))
+            } catch (e: Exception) { }
+        }
     }
 }
 
 @Composable
 fun Home() {
     val ctx = LocalContext.current
-    val apps = remember { loadApps(ctx) }
+    val prefs = remember { ctx.getSharedPreferences("outline", Context.MODE_PRIVATE) }
+    var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
+    LaunchedEffect(tick.intValue) { apps = withContext(Dispatchers.Default) { loadApps(ctx) } }
+
+    val styles = remember {
+        mutableStateMapOf<String, Int>().apply {
+            prefs.all.forEach { (k, v) -> if (k.startsWith("style:") && v is Int) put(k.removePrefix("style:"), v) }
+        }
+    }
+
+    // Draw all icons in the background once, so scrolling is smooth
+    val px = with(LocalDensity.current) { 38.dp.roundToPx() }
+    LaunchedEffect(apps) {
+        val work = apps.map { Triple(it.pkg, it.label, styles[it.pkg] ?: 0) }
+        withContext(Dispatchers.Default) {
+            work.forEach { (pkg, label, style) -> IconCache.load(ctx, pkg, label, px, Ink.toArgb(), style) }
+        }
+    }
+
     var query by remember { mutableStateOf("") }
     val shown = remember(apps, query) {
         if (query.isBlank()) apps else apps.filter { it.label.contains(query.trim(), ignoreCase = true) }
@@ -86,7 +129,9 @@ fun Home() {
     fun launch(pkg: String) { ctx.packageManager.getLaunchIntentForPackage(pkg)?.let(ctx::startActivity) }
 
     Row(Modifier.fillMaxSize()) {
-        AppList(shown, Modifier.weight(1f).fillMaxHeight().background(Black), ::launch)
+        AppList(
+            shown, styles, Modifier.weight(1f).fillMaxHeight().background(Black), ::launch
+        ) { pkg, style -> prefs.edit().putInt("style:$pkg", style).apply(); styles[pkg] = style }
         Widgets(
             Modifier.weight(1f).fillMaxHeight().background(Paper),
             query, { query = it },
@@ -95,21 +140,103 @@ fun Home() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun AppList(apps: List<AppItem>, modifier: Modifier, onLaunch: (String) -> Unit) {
-    LazyColumn(
-        modifier = modifier.statusBarsPadding().navigationBarsPadding(),
-        contentPadding = PaddingValues(start = 20.dp, end = 12.dp, top = 48.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        items(apps, key = { it.pkg }) { app ->
-            Row(
-                Modifier.fillMaxWidth().height(52.dp).clickable { onLaunch(app.pkg) },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+fun AppList(
+    apps: List<AppItem>, styles: Map<String, Int>, modifier: Modifier,
+    onLaunch: (String) -> Unit, onStyle: (String, Int) -> Unit
+) {
+    val listState = rememberLazyListState()
+    var menuApp by remember { mutableStateOf<AppItem?>(null) }
+
+    Box(modifier.statusBarsPadding().navigationBarsPadding()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 26.dp, end = 12.dp, top = 48.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(apps, key = { it.pkg }) { app ->
+                Row(
+                    Modifier.fillMaxWidth().height(52.dp)
+                        .combinedClickable(onClick = { onLaunch(app.pkg) }, onLongClick = { menuApp = app }),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    OutlineIcon(app.pkg, Ink, 38.dp, app.label, styles[app.pkg] ?: 0)
+                    Text(app.label, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        FastScroller(listState, apps, Modifier.align(Alignment.CenterStart).padding(top = 48.dp, bottom = 24.dp))
+    }
+
+    menuApp?.let { app ->
+        Dialog(onDismissRequest = { menuApp = null }) {
+            Column(
+                Modifier.background(Paper, RoundedCornerShape(22.dp)).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlineIcon(app.pkg, Ink, 38.dp, app.label)
-                Text(app.label, color = Ink, fontSize = 17.sp, maxLines = 1)
+                Text("${app.label} icon", color = Black, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                val current = styles[app.pkg] ?: 0
+                listOf("Auto", "Solid shape", "Detail", "Outline", "Letter").forEachIndexed { i, name ->
+                    Text(
+                        name, color = Black, fontSize = 15.sp,
+                        fontWeight = if (i == current) FontWeight.Bold else FontWeight.Normal,
+                        modifier = Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(14.dp))
+                            .clickable { onStyle(app.pkg, i); menuApp = null }.padding(12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Thin scroll bar on the left edge. Drag it to jump through the list. */
+@Composable
+fun FastScroller(state: LazyListState, apps: List<AppItem>, modifier: Modifier = Modifier) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    var dragging by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(modifier.width(26.dp).fillMaxHeight()) {
+        val trackPx = with(density) { maxHeight.toPx() }
+        val total = apps.size
+        val visible = state.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+        if (total > visible) {
+            val thumbH = (trackPx * visible / total).coerceAtLeast(with(density) { 56.dp.toPx() }).coerceAtMost(trackPx)
+            val frac = (state.firstVisibleItemIndex.toFloat() / (total - visible).coerceAtLeast(1)).coerceIn(0f, 1f)
+            val top = frac * (trackPx - thumbH)
+            val alpha by animateFloatAsState(if (dragging || state.isScrollInProgress) 0.95f else 0.3f, label = "sb")
+            val w by animateDpAsState(if (dragging) 6.dp else 3.dp, label = "sbw")
+
+            Box(
+                Modifier.fillMaxSize().pointerInput(total) {
+                    detectVerticalDragGestures(
+                        onDragStart = { dragging = true },
+                        onDragEnd = { dragging = false },
+                        onDragCancel = { dragging = false },
+                        onVerticalDrag = { change, _ ->
+                            change.consume()
+                            val f = (change.position.y / size.height).coerceIn(0f, 1f)
+                            scope.launch { state.scrollToItem((f * (total - 1)).toInt()) }
+                        }
+                    )
+                }
+            )
+            Box(
+                Modifier.offset { IntOffset(6.dp.roundToPx(), top.roundToInt()) }
+                    .width(w).height(with(density) { thumbH.toDp() })
+                    .clip(RoundedCornerShape(3.dp)).background(Ink.copy(alpha = alpha))
+            )
+            if (dragging) {
+                val letter = apps.getOrNull(state.firstVisibleItemIndex)?.label?.firstOrNull()?.uppercaseChar()?.toString() ?: ""
+                Box(
+                    Modifier.offset { IntOffset(34.dp.roundToPx(), (top + thumbH / 2 - 22.dp.toPx()).roundToInt()) }
+                        .size(44.dp).background(Black, RoundedCornerShape(14.dp))
+                        .border(1.5.dp, Ink, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) { Text(letter, color = Ink, fontSize = 20.sp) }
             }
         }
     }
@@ -119,8 +246,7 @@ fun AppList(apps: List<AppItem>, modifier: Modifier, onLaunch: (String) -> Unit)
 @Composable
 fun Widgets(modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: () -> Unit) {
     val ctx = LocalContext.current
-    var now by remember { mutableStateOf(LocalDateTime.now()) }
-    LaunchedEffect(Unit) { while (true) { now = LocalDateTime.now(); delay(1000) } }
+    val today = remember(tick.intValue) { LocalDate.now() }
 
     Column(
         modifier.statusBarsPadding().navigationBarsPadding().imePadding()
@@ -130,20 +256,35 @@ fun Widgets(modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: 
             Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(28.dp)
         ) {
-            // Long-press the clock to preview the lock screen
-            Column(Modifier.combinedClickable(onClick = {}, onLongClick = {
-                ctx.startActivity(Intent(ctx, LockActivity::class.java))
-            })) {
-                Text(now.format(DateTimeFormatter.ofPattern("h:mm")), color = Black, fontSize = 52.sp, fontWeight = FontWeight.Light)
-                Text(now.format(DateTimeFormatter.ofPattern("EEEE, MMM d")), color = Black.copy(alpha = .7f), fontSize = 14.sp)
-            }
-            MonthGrid(now)
+            Clock { ctx.startActivity(Intent(ctx, LockActivity::class.java)) }
+            MonthGrid(today)
             NotesCard()
             MediaCard()
             SetupLink()
         }
         Spacer(Modifier.height(12.dp))
         SearchPill(query, onQuery, onGo)
+    }
+}
+
+/** Long-press the clock to preview the lock screen. Only this part redraws each second. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun Clock(onLongPress: () -> Unit) {
+    var time by remember { mutableStateOf("") }
+    var date by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val tf = DateTimeFormatter.ofPattern("h:mm")
+        val df = DateTimeFormatter.ofPattern("EEEE, MMM d")
+        while (true) {
+            val n = LocalDateTime.now()
+            time = n.format(tf); date = n.format(df)
+            delay(1000)
+        }
+    }
+    Column(Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)) {
+        Text(time, color = Black, fontSize = 52.sp, fontWeight = FontWeight.Light)
+        Text(date, color = Black.copy(alpha = .7f), fontSize = 14.sp)
     }
 }
 
@@ -171,8 +312,8 @@ fun SearchPill(query: String, onQuery: (String) -> Unit, onGo: () -> Unit) {
 @Composable
 fun SetupLink() {
     val ctx = LocalContext.current
-    tick.intValue
-    if (!Settings.canDrawOverlays(ctx)) {
+    val canOverlay = remember(tick.intValue) { Settings.canDrawOverlays(ctx) }
+    if (!canOverlay) {
         Text(
             "Enable lock screen", color = Black, fontSize = 13.sp,
             modifier = Modifier.clickable {
@@ -183,22 +324,22 @@ fun SetupLink() {
 }
 
 @Composable
-fun MonthGrid(now: LocalDateTime) {
-    val ym = YearMonth.from(now)
+fun MonthGrid(today: LocalDate) {
+    val ym = YearMonth.from(today)
     val lead = ym.atDay(1).dayOfWeek.value % 7 // Sunday-first
     val cells = List(lead) { 0 } + (1..ym.lengthOfMonth()).toList()
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(now.format(DateTimeFormatter.ofPattern("MMMM")), color = Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(today.format(DateTimeFormatter.ofPattern("MMMM")), color = Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         Row { "SMTWTFS".forEach { Text("$it", Modifier.weight(1f), color = Black.copy(alpha = .6f), fontSize = 11.sp, textAlign = TextAlign.Center) } }
         cells.chunked(7).forEach { week ->
             Row {
                 for (i in 0 until 7) {
                     val day = week.getOrNull(i) ?: 0
-                    val today = day == now.dayOfMonth
+                    val isToday = day == today.dayOfMonth
                     Box(
-                        Modifier.weight(1f).height(22.dp).clip(CircleShape).background(if (today) Black else Color.Transparent),
+                        Modifier.weight(1f).height(22.dp).clip(CircleShape).background(if (isToday) Black else Color.Transparent),
                         contentAlignment = Alignment.Center
-                    ) { if (day > 0) Text("$day", color = if (today) Paper else Black, fontSize = 12.sp) }
+                    ) { if (day > 0) Text("$day", color = if (isToday) Paper else Black, fontSize = 12.sp) }
                 }
             }
         }
@@ -227,36 +368,43 @@ fun NotesCard() {
     }
 }
 
+/** Always visible: shows what is playing, or tells you what is missing. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MediaCard() {
     val ctx = LocalContext.current
-    tick.intValue
-    val enabled = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
+    val enabled = remember(tick.intValue) {
+        NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
+    }
     val title by MediaState.title
     val playing by MediaState.playing
-
-    if (!enabled) {
-        Text(
-            "Enable media controls", color = Black, fontSize = 13.sp,
-            modifier = Modifier.clickable { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-        )
-        return
-    }
-    val t = title ?: return
     val tc = MediaState.controller?.transportControls
+    val live = enabled && title != null
+    val line = when {
+        !enabled -> "Tap to enable media access"
+        title == null -> "Nothing playing"
+        else -> title.orEmpty()
+    }
     Column(
         Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(18.dp)).padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Text("Music", color = Black.copy(alpha = .7f), fontSize = 11.sp)
-        Text(t, color = Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, modifier = Modifier.basicMarquee())
+        Text(
+            line, color = Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
+            modifier = Modifier.basicMarquee().then(
+                if (!enabled) Modifier.clickable { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } else Modifier
+            )
+        )
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.SkipPrevious, "Previous", tint = Black, modifier = Modifier.size(36.dp).clickable { tc?.skipToPrevious() }.padding(7.dp))
-            Box(Modifier.size(40.dp).border(1.5.dp, Black, RoundedCornerShape(14.dp)).clickable { if (playing) tc?.pause() else tc?.play() }, contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.fillMaxWidth().alpha(if (live) 1f else 0.35f),
+            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Outlined.SkipPrevious, "Previous", tint = Black, modifier = Modifier.size(36.dp).clickable(enabled = live) { tc?.skipToPrevious() }.padding(7.dp))
+            Box(Modifier.size(40.dp).border(1.5.dp, Black, RoundedCornerShape(14.dp)).clickable(enabled = live) { if (playing) tc?.pause() else tc?.play() }, contentAlignment = Alignment.Center) {
                 Icon(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, if (playing) "Pause" else "Play", tint = Black)
             }
-            Icon(Icons.Outlined.SkipNext, "Next", tint = Black, modifier = Modifier.size(36.dp).clickable { tc?.skipToNext() }.padding(7.dp))
+            Icon(Icons.Outlined.SkipNext, "Next", tint = Black, modifier = Modifier.size(36.dp).clickable(enabled = live) { tc?.skipToNext() }.padding(7.dp))
         }
     }
 }

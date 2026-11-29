@@ -9,14 +9,27 @@ import android.media.session.MediaController
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,24 +43,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 private val CardBg = Color(0xFF161616)
 private val CardBorder = Color(0xFF5A5A5A)
 private val Light = Color(0xFFF2F2F2)
+private val Dim = Color(0xFFC8C8C8)
 
 class LockActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,22 +78,33 @@ class LockActivity : ComponentActivity() {
         setContent { LockScreen(onUnlock = ::unlock) }
     }
 
-    private fun unlock() {
+    private fun unlock(onFail: () -> Unit) {
         val km = getSystemService(KeyguardManager::class.java)
         if (!km.isKeyguardLocked) { finish(); return }
         km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
             override fun onDismissSucceeded() { finish() }
+            override fun onDismissCancelled() { onFail() }
+            override fun onDismissError() { onFail() }
         })
     }
 }
 
-private fun Modifier.swipeUp(onSwipe: () -> Unit): Modifier = pointerInput(Unit) {
-    var total = 0f
+/** Drag up: the view follows the finger, springs back on release, and fires [onTrigger] if pulled far enough. */
+private fun Modifier.lift(
+    y: Animatable<Float, AnimationVector1D>, scope: CoroutineScope,
+    limit: Float, threshold: Float, onTrigger: () -> Unit
+): Modifier = pointerInput(Unit) {
     detectVerticalDragGestures(
-        onDragStart = { total = 0f },
-        onDragEnd = { if (total < -100f) onSwipe() },
-        onDragCancel = {},
-        onVerticalDrag = { _, dy -> total += dy }
+        onDragStart = { scope.launch { y.stop() } },
+        onDragEnd = {
+            if (y.value < -threshold) onTrigger()
+            scope.launch { y.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)) }
+        },
+        onDragCancel = { scope.launch { y.animateTo(0f) } },
+        onVerticalDrag = { change, dy ->
+            change.consume()
+            scope.launch { y.snapTo((y.value + dy).coerceIn(-limit, 0f)) }
+        }
     )
 }
 
@@ -96,6 +128,10 @@ private fun openCamera(ctx: Context) {
     }
 }
 
+private fun appLabel(ctx: Context, pkg: String): String = try {
+    ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
+} catch (e: Exception) { pkg }
+
 /** Each character is white on the black half and black on the white half. */
 @Composable
 fun SplitText(text: String, size: TextUnit, weight: FontWeight, half: Float) {
@@ -112,11 +148,50 @@ fun SplitText(text: String, size: TextUnit, weight: FontWeight, half: Float) {
 }
 
 @Composable
-fun LockScreen(onUnlock: () -> Unit) {
+fun LockClock(half: Float) {
+    var time by remember { mutableStateOf("") }
+    var date by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val tf = DateTimeFormatter.ofPattern("h:mm")
+        val df = DateTimeFormatter.ofPattern("EEEE, MMMM d")
+        while (true) {
+            val n = LocalDateTime.now()
+            time = n.format(tf); date = n.format(df)
+            delay(1000)
+        }
+    }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        SplitText(time, 104.sp, FontWeight.Light, half)
+        SplitText(date, 14.sp, FontWeight.Normal, half)
+    }
+}
+
+@Composable
+fun LockScreen(onUnlock: (() -> Unit) -> Unit) {
     val ctx = LocalContext.current
-    var now by remember { mutableStateOf(LocalDateTime.now()) }
-    LaunchedEffect(Unit) { while (true) { now = LocalDateTime.now(); delay(1000) } }
-    val half = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() } / 2f
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val cfg = LocalConfiguration.current
+    val half = with(density) { cfg.screenWidthDp.dp.toPx() } / 2f
+    val screenH = with(density) { cfg.screenHeightDp.dp.toPx() }
+    val limit = with(density) { 70.dp.toPx() }
+    val threshold = with(density) { 40.dp.toPx() }
+
+    // Whole screen slides up with the finger
+    val lockY = remember { Animatable(0f) }
+    // Staggered entrance
+    val a1 = remember { Animatable(0f) }
+    val a2 = remember { Animatable(0f) }
+    val a3 = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        launch { a1.animateTo(1f, tween(450)) }
+        launch { delay(120); a2.animateTo(1f, tween(450)) }
+        launch { delay(240); a3.animateTo(1f, tween(450)) }
+        MediaState.listener?.reload()
+    }
+    // Little bobbing hint on "Swipe up to unlock"
+    val inf = rememberInfiniteTransition(label = "hint")
+    val bob by inf.animateFloat(0f, -10f, infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "bob")
 
     var torch by remember { mutableStateOf(false) }
     DisposableEffect(Unit) {
@@ -127,96 +202,225 @@ fun LockScreen(onUnlock: () -> Unit) {
         cm.registerTorchCallback(cb, null)
         onDispose { cm.unregisterTorchCallback(cb) }
     }
+    val torchY = remember { Animatable(0f) }
+    val camY = remember { Animatable(0f) }
 
     val notifs by MediaState.notifs
     val mediaTitle by MediaState.title
     val playing by MediaState.playing
     val tc = MediaState.controller?.transportControls
+    val mediaEnabled = remember { NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName) }
+    var muteTarget by remember { mutableStateOf<Notif?>(null) }
 
     Box(
         Modifier.fillMaxSize()
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragStart = { scope.launch { lockY.stop() } },
+                    onDragEnd = {
+                        scope.launch {
+                            if (lockY.value < -screenH * 0.15f) {
+                                lockY.animateTo(-screenH, tween(200))
+                                onUnlock { scope.launch { lockY.animateTo(0f, spring()) } }
+                            } else lockY.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy))
+                        }
+                    },
+                    onDragCancel = { scope.launch { lockY.animateTo(0f, spring()) } },
+                    onVerticalDrag = { change, dy ->
+                        change.consume()
+                        scope.launch { lockY.snapTo((lockY.value + dy).coerceIn(-screenH, 0f)) }
+                    }
+                )
+            }
+            .graphicsLayer {
+                translationY = lockY.value
+                alpha = (1f + lockY.value / screenH).coerceIn(0f, 1f)
+            }
             .background(Brush.horizontalGradient(0f to Color.Black, 0.47f to Color.Black, 0.53f to Color.White, 1f to Color.White))
-            .swipeUp(onUnlock)
     ) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 20.dp)) {
             Spacer(Modifier.height(40.dp))
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                SplitText(now.format(DateTimeFormatter.ofPattern("h:mm")), 104.sp, FontWeight.Light, half)
-                SplitText(now.format(DateTimeFormatter.ofPattern("EEEE, MMMM d")), 14.sp, FontWeight.Normal, half)
-            }
+            Box(Modifier.graphicsLayer { alpha = a1.value; translationY = (1f - a1.value) * -60f }) { LockClock(half) }
             Spacer(Modifier.height(32.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { notifs.forEach { NotifCard(it) } }
-            Spacer(Modifier.weight(1f))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                SplitText("Swipe up to unlock", 12.sp, FontWeight.Normal, half)
+            Column(
+                Modifier.graphicsLayer { alpha = a2.value; translationY = (1f - a2.value) * 60f },
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                notifs.forEach { n ->
+                    key(n.key) {
+                        SwipeNotif(n, scope,
+                            onDismiss = { MediaState.listener?.dismiss(it.key) },
+                            onMute = { muteTarget = it })
+                    }
+                }
             }
+            Spacer(Modifier.weight(1f))
+            Box(
+                Modifier.fillMaxWidth().graphicsLayer { alpha = a3.value; translationY = bob },
+                contentAlignment = Alignment.Center
+            ) { SplitText("Swipe up to unlock", 12.sp, FontWeight.Normal, half) }
             Spacer(Modifier.height(10.dp))
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                    .graphicsLayer { alpha = a3.value; translationY = (1f - a3.value) * 80f },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                ShortcutButton(Icons.Outlined.FlashlightOn, "Flashlight", torch) { setTorch(ctx, !torch) }
-                mediaTitle?.let { LockMedia(it, playing, tc) }
-                ShortcutButton(Icons.Outlined.CameraAlt, "Camera", false) { openCamera(ctx) }
+                ShortcutButton(Icons.Outlined.FlashlightOn, "Flashlight", torch, torchY, scope, limit, threshold) { setTorch(ctx, !torch) }
+                LockMedia(mediaTitle, mediaEnabled, playing, tc)
+                ShortcutButton(Icons.Outlined.CameraAlt, "Camera", false, camY, scope, limit, threshold) { openCamera(ctx) }
+            }
+        }
+
+        muteTarget?.let { n ->
+            Box(
+                Modifier.fillMaxSize().background(Color(0xAA000000)).clickable { muteTarget = null },
+                contentAlignment = Alignment.Center
+            ) {
+                val shape = RoundedCornerShape(22.dp)
+                Column(
+                    Modifier.width(260.dp).background(CardBg, shape).border(1.dp, CardBorder, shape).clickable { }.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Mute ${appLabel(ctx, n.pkg)} for…", color = Light, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    listOf("15 minutes" to 15 * 60_000L, "1 hour" to 3_600_000L, "8 hours" to 8 * 3_600_000L, "24 hours" to 24 * 3_600_000L)
+                        .forEach { (name, ms) ->
+                            Text(
+                                name, color = Light, fontSize = 14.sp,
+                                modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                                    .clickable { MediaState.listener?.mute(n.key, n.pkg, ms); muteTarget = null }
+                                    .padding(12.dp)
+                            )
+                        }
+                    Text("Cancel", color = Dim, fontSize = 13.sp, modifier = Modifier.clickable { muteTarget = null }.padding(top = 4.dp))
+                }
             }
         }
     }
 }
 
 @Composable
-fun ShortcutButton(icon: ImageVector, desc: String, active: Boolean, onSwipe: () -> Unit) {
+fun ShortcutButton(
+    icon: ImageVector, desc: String, active: Boolean,
+    y: Animatable<Float, AnimationVector1D>, scope: CoroutineScope,
+    limit: Float, threshold: Float, onTrigger: () -> Unit
+) {
     val shape = RoundedCornerShape(20.dp)
+    val bg by animateColorAsState(if (active) Light else CardBg, tween(250), label = "bg")
+    val tint by animateColorAsState(if (active) CardBg else Light, tween(250), label = "tint")
     Box(
-        Modifier.size(56.dp).clip(shape).background(if (active) Light else CardBg)
-            .border(1.5.dp, Color(0xFF8A8A8A), shape).swipeUp(onSwipe),
+        Modifier.lift(y, scope, limit, threshold, onTrigger)
+            .graphicsLayer {
+                translationY = y.value
+                val s = 1f + (-y.value / limit) * 0.15f
+                scaleX = s; scaleY = s
+            }
+            .size(56.dp).clip(shape).background(bg).border(1.5.dp, Color(0xFF8A8A8A), shape),
         contentAlignment = Alignment.Center
-    ) { Icon(icon, desc, tint = if (active) CardBg else Light, modifier = Modifier.size(28.dp)) }
+    ) { Icon(icon, desc, tint = tint, modifier = Modifier.size(28.dp)) }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LockMedia(title: String, playing: Boolean, tc: MediaController.TransportControls?) {
+fun LockMedia(title: String?, enabled: Boolean, playing: Boolean, tc: MediaController.TransportControls?) {
+    val ctx = LocalContext.current
     val shape = RoundedCornerShape(20.dp)
+    val live = enabled && title != null
+    val line = when {
+        !enabled -> "Tap to enable media access"
+        title == null -> "Nothing playing"
+        else -> title
+    }
     Column(
         Modifier.width(190.dp).background(CardBg, shape).border(1.dp, CardBorder, shape)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        Text("Music", color = Color(0xFFC8C8C8), fontSize = 11.sp)
-        Text(title, color = Light, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, modifier = Modifier.basicMarquee())
+        Text("Music", color = Dim, fontSize = 11.sp)
+        Text(
+            line, color = Light, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
+            modifier = Modifier.basicMarquee().then(
+                if (!enabled) Modifier.clickable {
+                    ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } else Modifier
+            )
+        )
         Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.SkipPrevious, "Previous", tint = Light, modifier = Modifier.size(34.dp).clickable { tc?.skipToPrevious() }.padding(7.dp))
-            Box(Modifier.size(38.dp).border(1.5.dp, Light, RoundedCornerShape(13.dp)).clickable { if (playing) tc?.pause() else tc?.play() }, contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.fillMaxWidth().graphicsLayer { alpha = if (live) 1f else 0.35f },
+            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Outlined.SkipPrevious, "Previous", tint = Light, modifier = Modifier.size(34.dp).clickable(enabled = live) { tc?.skipToPrevious() }.padding(7.dp))
+            Box(Modifier.size(38.dp).border(1.5.dp, Light, RoundedCornerShape(13.dp)).clickable(enabled = live) { if (playing) tc?.pause() else tc?.play() }, contentAlignment = Alignment.Center) {
                 Icon(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, if (playing) "Pause" else "Play", tint = Light)
             }
-            Icon(Icons.Outlined.SkipNext, "Next", tint = Light, modifier = Modifier.size(34.dp).clickable { tc?.skipToNext() }.padding(7.dp))
+            Icon(Icons.Outlined.SkipNext, "Next", tint = Light, modifier = Modifier.size(34.dp).clickable(enabled = live) { tc?.skipToNext() }.padding(7.dp))
         }
     }
 }
 
+@Composable
+fun RevealPill(text: String, icon: ImageVector) {
+    Row(
+        Modifier.background(CardBg, RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(icon, null, tint = Light, modifier = Modifier.size(16.dp))
+        Text(text, color = Light, fontSize = 12.sp)
+    }
+}
+
+/** Swipe left = dismiss, swipe right = mute (asks for how long). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun NotifCard(n: Notif) {
+fun SwipeNotif(n: Notif, scope: CoroutineScope, onDismiss: (Notif) -> Unit, onMute: (Notif) -> Unit) {
     val ctx = LocalContext.current
-    val label = remember(n.pkg) {
-        try { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(n.pkg, 0)).toString() }
-        catch (e: Exception) { n.pkg }
-    }
+    val label = remember(n.pkg) { appLabel(ctx, n.pkg) }
+    val x = remember { Animatable(0f) }
+    var w by remember { mutableFloatStateOf(1f) }
     val shape = RoundedCornerShape(20.dp)
-    Row(
-        Modifier.fillMaxWidth().background(CardBg, shape).border(1.dp, CardBorder, shape).padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        OutlineIcon(n.pkg, Light, 32.dp, label)
-        Column(Modifier.weight(1f)) {
-            Text(label, color = Light, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text(
-                listOf(n.title, n.text).filter { it.isNotBlank() }.joinToString(" — "),
-                color = Color(0xFFC8C8C8), fontSize = 13.sp, maxLines = 1, softWrap = false,
-                modifier = Modifier.basicMarquee()
-            )
+
+    Box(Modifier.fillMaxWidth().onSizeChanged { w = it.width.toFloat() }) {
+        Box(Modifier.matchParentSize().padding(horizontal = 14.dp)) {
+            if (x.value > 8f) Box(Modifier.align(Alignment.CenterStart)) { RevealPill("Mute", Icons.Outlined.NotificationsOff) }
+            if (x.value < -8f) Box(Modifier.align(Alignment.CenterEnd)) { RevealPill("Dismiss", Icons.Outlined.Close) }
+        }
+        Row(
+            Modifier
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { scope.launch { x.stop() } },
+                        onDragEnd = {
+                            scope.launch {
+                                when {
+                                    x.value < -w * 0.4f -> { x.animateTo(-w, tween(180)); onDismiss(n) }
+                                    x.value > w * 0.4f -> { x.animateTo(0f, spring()); onMute(n) }
+                                    else -> x.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy))
+                                }
+                            }
+                        },
+                        onDragCancel = { scope.launch { x.animateTo(0f, spring()) } },
+                        onHorizontalDrag = { change, dx ->
+                            change.consume()
+                            scope.launch { x.snapTo(x.value + dx) }
+                        }
+                    )
+                }
+                .offset { IntOffset(x.value.roundToInt(), 0) }
+                .fillMaxWidth().background(CardBg, shape).border(1.dp, CardBorder, shape)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlineIcon(n.pkg, Light, 32.dp, label)
+            Column(Modifier.weight(1f)) {
+                Text(label, color = Light, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(
+                    listOf(n.title, n.text).filter { it.isNotBlank() }.joinToString(" — "),
+                    color = Dim, fontSize = 13.sp, maxLines = 1, softWrap = false,
+                    modifier = Modifier.basicMarquee()
+                )
+            }
         }
     }
 }
