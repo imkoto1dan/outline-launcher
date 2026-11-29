@@ -1,6 +1,8 @@
 package com.example.outline
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -49,6 +51,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -105,7 +110,20 @@ fun Home() {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("outline", Context.MODE_PRIVATE) }
     var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
-    LaunchedEffect(tick.intValue) { apps = withContext(Dispatchers.Default) { loadApps(ctx) } }
+    // Only rebuild the app list when an app is installed, removed or changed
+    var pkgTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(Unit) {
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) { pkgTick++ }
+        }
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED); addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(ctx, r, f, ContextCompat.RECEIVER_EXPORTED)
+        onDispose { ctx.unregisterReceiver(r) }
+    }
+    LaunchedEffect(pkgTick) { apps = withContext(Dispatchers.Default) { loadApps(ctx) } }
 
     val styles = remember {
         mutableStateMapOf<String, Int>().apply {
@@ -273,13 +291,17 @@ fun Widgets(modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: 
 fun Clock(onLongPress: () -> Unit) {
     var time by remember { mutableStateOf("") }
     var date by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // Only ticks while the screen is showing, and only once a minute
+    LaunchedEffect(lifecycle) {
         val tf = DateTimeFormatter.ofPattern("h:mm")
         val df = DateTimeFormatter.ofPattern("EEEE, MMM d")
-        while (true) {
-            val n = LocalDateTime.now()
-            time = n.format(tf); date = n.format(df)
-            delay(1000)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val n = LocalDateTime.now()
+                time = n.format(tf); date = n.format(df)
+                delay(60_000L - System.currentTimeMillis() % 60_000L + 20L)
+            }
         }
     }
     Column(Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)) {
@@ -350,6 +372,8 @@ fun MonthGrid(today: LocalDate) {
 fun NotesCard() {
     val prefs = LocalContext.current.getSharedPreferences("outline", Context.MODE_PRIVATE)
     var note by remember { mutableStateOf(prefs.getString("note", "") ?: "") }
+    // Save half a second after typing stops instead of on every key
+    LaunchedEffect(note) { delay(500); prefs.edit().putString("note", note).apply() }
     Column(
         Modifier.fillMaxWidth().heightIn(min = 110.dp)
             .border(1.5.dp, Black, RoundedCornerShape(18.dp)).padding(14.dp)
@@ -360,7 +384,7 @@ fun NotesCard() {
             if (note.isEmpty()) Text("Tap to write a note", color = Black.copy(alpha = .7f), fontSize = 13.sp)
             BasicTextField(
                 value = note,
-                onValueChange = { note = it; prefs.edit().putString("note", it).apply() },
+                onValueChange = { note = it },
                 textStyle = TextStyle(color = Black, fontSize = 13.sp),
                 modifier = Modifier.fillMaxWidth()
             )

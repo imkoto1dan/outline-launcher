@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -151,13 +154,17 @@ fun SplitText(text: String, size: TextUnit, weight: FontWeight, half: Float) {
 fun LockClock(half: Float) {
     var time by remember { mutableStateOf("") }
     var date by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // Only ticks while the screen is showing, and only once a minute
+    LaunchedEffect(lifecycle) {
         val tf = DateTimeFormatter.ofPattern("h:mm")
         val df = DateTimeFormatter.ofPattern("EEEE, MMMM d")
-        while (true) {
-            val n = LocalDateTime.now()
-            time = n.format(tf); date = n.format(df)
-            delay(1000)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val n = LocalDateTime.now()
+                time = n.format(tf); date = n.format(df)
+                delay(60_000L - System.currentTimeMillis() % 60_000L + 20L)
+            }
         }
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
