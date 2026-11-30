@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
@@ -55,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,6 +72,8 @@ private val Ink = Color(0xFFEDEDED)
 
 /** Bumped every time the launcher comes back to the front, so permission checks refresh. */
 private val tick = mutableIntStateOf(0)
+
+private const val DIVIDER = "__divider__"
 
 data class AppItem(val label: String, val pkg: String)
 
@@ -110,6 +114,7 @@ fun Home() {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("outline", Context.MODE_PRIVATE) }
     var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
+
     // Only rebuild the app list when an app is installed, removed or changed
     var pkgTick by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) {
@@ -140,30 +145,92 @@ fun Home() {
         }
     }
 
+    // Pinned apps, hidden apps and settings
+    var favs by remember { mutableStateOf(prefs.getStringSet("fav", emptySet()).orEmpty().toSet()) }
+    var hidden by remember { mutableStateOf(prefs.getStringSet("hidden", emptySet()).orEmpty().toSet()) }
+    var swap by remember { mutableStateOf(prefs.getBoolean("swap", false)) }
+    var showBattery by remember { mutableStateOf(prefs.getBoolean("battery", true)) }
+    var showHidden by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    fun saveSet(key: String, s: Set<String>) { prefs.edit().putStringSet(key, HashSet(s)).apply() }
+
     var query by remember { mutableStateOf("") }
-    val shown = remember(apps, query) {
-        if (query.isBlank()) apps else apps.filter { it.label.contains(query.trim(), ignoreCase = true) }
+    val shown = remember(apps, query, favs, hidden, showHidden) {
+        if (query.isNotBlank()) {
+            // Searching also finds hidden apps
+            apps.filter { it.label.contains(query.trim(), ignoreCase = true) }
+        } else {
+            val visible = apps.filter { showHidden || it.pkg !in hidden }
+            val pinned = visible.filter { it.pkg in favs }
+            val rest = visible.filter { it.pkg !in favs }
+            if (pinned.isNotEmpty() && rest.isNotEmpty()) pinned + AppItem("", DIVIDER) + rest else pinned + rest
+        }
     }
     fun launch(pkg: String) { ctx.packageManager.getLaunchIntentForPackage(pkg)?.let(ctx::startActivity) }
 
-    Row(Modifier.fillMaxSize()) {
+    val listPane: @Composable RowScope.() -> Unit = {
         AppList(
-            shown, styles, Modifier.weight(1f).fillMaxHeight().background(Black), ::launch
-        ) { pkg, style -> prefs.edit().putInt("style:$pkg", style).apply(); styles[pkg] = style }
+            shown, styles, favs, hidden,
+            Modifier.weight(1f).fillMaxHeight().background(Black), ::launch,
+            { pkg, style -> prefs.edit().putInt("style:$pkg", style).apply(); styles[pkg] = style },
+            { pkg -> favs = if (pkg in favs) favs - pkg else favs + pkg; saveSet("fav", favs) },
+            { pkg -> hidden = if (pkg in hidden) hidden - pkg else hidden + pkg; saveSet("hidden", hidden) }
+        )
+    }
+    val widgetPane: @Composable RowScope.() -> Unit = {
         Widgets(
             Modifier.weight(1f).fillMaxHeight().background(Paper),
             query, { query = it },
-            { shown.firstOrNull()?.let { launch(it.pkg); query = "" } }
+            { shown.firstOrNull { it.pkg != DIVIDER }?.let { launch(it.pkg); query = "" } },
+            showBattery, { settingsOpen = true }
         )
     }
+    Row(Modifier.fillMaxSize()) {
+        if (swap) { widgetPane(); listPane() } else { listPane(); widgetPane() }
+    }
+
+    if (settingsOpen) {
+        Dialog(onDismissRequest = { settingsOpen = false }) {
+            Column(
+                Modifier.background(Paper, RoundedCornerShape(22.dp)).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Settings", color = Black, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                SettingRow("Swap sides", swap) { swap = it; prefs.edit().putBoolean("swap", it).apply() }
+                SettingRow("Battery widget", showBattery) { showBattery = it; prefs.edit().putBoolean("battery", it).apply() }
+                SettingRow("Show hidden apps (${hidden.size})", showHidden) { showHidden = it }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingRow(text: String, on: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(14.dp)).clickable { onToggle(!on) }.padding(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(text, color = Black, fontSize = 15.sp)
+        Text(if (on) "On" else "Off", color = Black, fontSize = 15.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+    }
+}
+
+@Composable
+fun MenuItem(text: String, bold: Boolean = false, onClick: () -> Unit) {
+    Text(
+        text, color = Black, fontSize = 15.sp, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+        modifier = Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(12.dp)
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AppList(
-    apps: List<AppItem>, styles: Map<String, Int>, modifier: Modifier,
-    onLaunch: (String) -> Unit, onStyle: (String, Int) -> Unit
+    apps: List<AppItem>, styles: Map<String, Int>, favs: Set<String>, hidden: Set<String>, modifier: Modifier,
+    onLaunch: (String) -> Unit, onStyle: (String, Int) -> Unit,
+    onToggleFav: (String) -> Unit, onToggleHidden: (String) -> Unit
 ) {
+    val ctx = LocalContext.current
     val listState = rememberLazyListState()
     var menuApp by remember { mutableStateOf<AppItem?>(null) }
 
@@ -175,14 +242,18 @@ fun AppList(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(apps, key = { it.pkg }) { app ->
-                Row(
-                    Modifier.fillMaxWidth().height(52.dp)
-                        .combinedClickable(onClick = { onLaunch(app.pkg) }, onLongClick = { menuApp = app }),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    OutlineIcon(app.pkg, Ink, 38.dp, app.label, styles[app.pkg] ?: 0)
-                    Text(app.label, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (app.pkg == DIVIDER) {
+                    Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink.copy(alpha = 0.25f)))
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().height(52.dp)
+                            .combinedClickable(onClick = { onLaunch(app.pkg) }, onLongClick = { menuApp = app }),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        OutlineIcon(app.pkg, Ink, 38.dp, app.label, styles[app.pkg] ?: 0)
+                        Text(app.label, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
@@ -192,18 +263,24 @@ fun AppList(
     menuApp?.let { app ->
         Dialog(onDismissRequest = { menuApp = null }) {
             Column(
-                Modifier.background(Paper, RoundedCornerShape(22.dp)).padding(20.dp),
+                Modifier.background(Paper, RoundedCornerShape(22.dp)).verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("${app.label} icon", color = Black, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(app.label, color = Black, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                MenuItem(if (app.pkg in favs) "Unpin from top" else "Pin to top") { onToggleFav(app.pkg); menuApp = null }
+                MenuItem(if (app.pkg in hidden) "Unhide" else "Hide") { onToggleHidden(app.pkg); menuApp = null }
+                MenuItem("App info") {
+                    ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.pkg}")))
+                    menuApp = null
+                }
+                MenuItem("Uninstall") {
+                    ctx.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.pkg}")))
+                    menuApp = null
+                }
+                Text("Icon style", color = Black.copy(alpha = .7f), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                 val current = styles[app.pkg] ?: 0
                 listOf("Auto", "Solid shape", "Detail", "Outline", "Letter").forEachIndexed { i, name ->
-                    Text(
-                        name, color = Black, fontSize = 15.sp,
-                        fontWeight = if (i == current) FontWeight.Bold else FontWeight.Normal,
-                        modifier = Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(14.dp))
-                            .clickable { onStyle(app.pkg, i); menuApp = null }.padding(12.dp)
-                    )
+                    MenuItem(name, bold = i == current) { onStyle(app.pkg, i); menuApp = null }
                 }
             }
         }
@@ -262,7 +339,10 @@ fun FastScroller(state: LazyListState, apps: List<AppItem>, modifier: Modifier =
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Widgets(modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: () -> Unit) {
+fun Widgets(
+    modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: () -> Unit,
+    showBattery: Boolean, onSettings: () -> Unit
+) {
     val ctx = LocalContext.current
     val today = remember(tick.intValue) { LocalDate.now() }
 
@@ -278,10 +358,56 @@ fun Widgets(modifier: Modifier, query: String, onQuery: (String) -> Unit, onGo: 
             MonthGrid(today)
             NotesCard()
             MediaCard()
+            if (showBattery) BatteryCard()
             SetupLink()
         }
         Spacer(Modifier.height(12.dp))
-        SearchPill(query, onQuery, onGo)
+        SearchPill(query, onQuery, onGo, onSettings)
+    }
+}
+
+/** Level and charging state. Only listens while the launcher is on screen. */
+@Composable
+fun BatteryCard() {
+    val ctx = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var level by remember { mutableIntStateOf(-1) }
+    var charging by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            fun update(i: Intent?) {
+                if (i == null) return
+                val l = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val sc = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                if (l >= 0 && sc > 0) level = l * 100 / sc
+                val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+            }
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) { update(i) }
+            }
+            try {
+                update(ContextCompat.registerReceiver(ctx, r, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_EXPORTED))
+                awaitCancellation()
+            } finally {
+                ctx.unregisterReceiver(r)
+            }
+        }
+    }
+    if (level >= 0) {
+        Column(
+            Modifier.fillMaxWidth().border(1.5.dp, Black, RoundedCornerShape(18.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
+                Text("Battery", color = Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (charging) Text("Charging", color = Black.copy(alpha = .7f), fontSize = 11.sp)
+            }
+            Text("$level%", color = Black, fontSize = 26.sp, fontWeight = FontWeight.Light)
+            Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Black.copy(alpha = .15f))) {
+                Box(Modifier.fillMaxWidth(level / 100f).fillMaxHeight().background(Black))
+            }
+        }
     }
 }
 
@@ -310,14 +436,16 @@ fun Clock(onLongPress: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SearchPill(query: String, onQuery: (String) -> Unit, onGo: () -> Unit) {
+fun SearchPill(query: String, onQuery: (String) -> Unit, onGo: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().height(44.dp).border(1.5.dp, Black, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Icon(Icons.Outlined.Search, null, tint = Black, modifier = Modifier.size(18.dp))
+        // Long-press the search icon to open settings
+        Icon(Icons.Outlined.Search, "Search", tint = Black, modifier = Modifier.combinedClickable(onClick = {}, onLongClick = onSettings).size(30.dp).padding(6.dp))
         Box(Modifier.weight(1f)) {
             if (query.isEmpty()) Text("Search", color = Black.copy(alpha = .7f), fontSize = 15.sp)
             BasicTextField(
